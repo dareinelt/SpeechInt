@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, errors, whisper
+from app import config, errors, vad, whisper
 from app import pipeline
 from app.main import app as gateway_app
 from conftest import (
@@ -23,6 +23,25 @@ from conftest import (
 )
 
 AUDIO = ("segment.wav", b"RIFF....WAVEfmt ", "audio/wav")
+
+VAD_WAV = b"RIFF....WAVEfiltered-audio"
+
+
+def vad_result(**overrides) -> dict:
+    result = {
+        "applied": True,
+        "speech_detected": True,
+        "reason": "",
+        "audio": VAD_WAV,
+        "filename": "segment.wav",
+        "mime": "audio/wav",
+        "original_ms": 1000,
+        "speech_ms": 400,
+        "removed_ms": 600,
+        "segments": 1,
+    }
+    result.update(overrides)
+    return result
 
 
 @pytest.fixture
@@ -149,9 +168,13 @@ def test_config_reports_capabilities_and_defaults(client):
     body = client.get("/v1/config").json()
 
     assert body["ok"] is True
-    assert set(body["capabilities"]) == {"transcribe", "process", "dictate", "chat"}
+    assert set(body["capabilities"]) == {"transcribe", "process", "dictate", "chat", "vad"}
     assert body["transcription"]["model"] == "small"
     assert body["transcription"]["language"] == "de"
+    vad_config = body["transcription"]["vad"]
+    assert vad_config["model"] == "silero-vad"
+    assert vad_config["enabled"] is True
+    assert vad_config["threshold"] == 0.5
     assert body["dictation"]["model"] == "Qwen3.5-2B Q4"
     assert body["limits"]["max_audio_mb"] == 25.0
     assert any(row["phrase"] == "neue zeile" for row in body["dictation"]["commands"])
@@ -458,6 +481,166 @@ def test_transcribe_sanitises_the_filename(client, fake_whisper):
     assert fake_whisper[0]["filename"] == "pass_wd.wav"
 
 
+# ── Silero VAD pre-filter ──────────────────────────────────────────────────────
+
+
+def test_transcribe_applies_silero_vad_by_default(client, fake_whisper, monkeypatch):
+    calls: list[tuple[bytes, object]] = []
+
+    async def filter_audio(content, settings):
+        calls.append((content, settings))
+        return vad_result()
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post("/v1/audio/transcriptions", files={"file": AUDIO})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["text"] == "hallo welt"
+    assert body["vad"] == {
+        "enabled": True,
+        "applied": True,
+        "speech_detected": True,
+        "original_ms": 1000,
+        "speech_ms": 400,
+        "removed_ms": 600,
+        "segments": 1,
+    }
+    assert len(calls) == 1
+    assert calls[0][0] == AUDIO[1]
+    # whisper receives the filtered WAV, not the original upload.
+    assert fake_whisper[0]["content"] == VAD_WAV
+    assert fake_whisper[0]["filename"] == "segment.wav"
+    assert fake_whisper[0]["mime"] == "audio/wav"
+
+
+def test_transcribe_can_disable_vad_per_request(client, fake_whisper, monkeypatch):
+    async def filter_audio(content, settings):
+        raise AssertionError("VAD must not run when vad=0")
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": AUDIO},
+        data={"vad": "0"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["vad"] == {"enabled": False, "applied": False}
+    assert fake_whisper[0]["content"] == AUDIO[1]
+
+
+def test_transcribe_skips_whisper_when_vad_finds_no_speech(client, fake_whisper, monkeypatch):
+    async def filter_audio(content, settings):
+        return vad_result(
+            speech_detected=False,
+            audio=None,
+            speech_ms=0,
+            removed_ms=1000,
+            segments=0,
+        )
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post("/v1/audio/transcriptions", files={"file": AUDIO})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["text"] == ""
+    assert body["empty"] is True
+    assert body["duration_ms"] == 0
+    assert body["bytes"] == len(AUDIO[1])
+    assert body["vad"]["applied"] is True
+    assert body["vad"]["speech_detected"] is False
+    assert body["vad"]["removed_ms"] == 1000
+    assert fake_whisper == []
+
+    text_response = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": AUDIO},
+        data={"response_format": "text"},
+    )
+    assert text_response.status_code == 200
+    assert text_response.text == ""
+    assert fake_whisper == []
+
+
+def test_transcribe_falls_back_to_original_audio_when_vad_is_unavailable(
+    client, fake_whisper, monkeypatch
+):
+    async def filter_audio(content, settings):
+        return vad_result(applied=False, speech_detected=False, audio=None, reason="Modell fehlt")
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post("/v1/audio/transcriptions", files={"file": AUDIO})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["vad"]["enabled"] is True
+    assert body["vad"]["applied"] is False
+    assert body["vad"]["reason"] == "Modell fehlt"
+    assert fake_whisper[0]["content"] == AUDIO[1]
+
+
+def test_vad_default_can_be_switched_off_by_environment(client, fake_whisper, monkeypatch):
+    monkeypatch.setenv("SPEECHINT_VAD_ENABLED", "false")
+    config.reset_settings()
+
+    async def filter_audio(content, settings):
+        raise AssertionError("VAD must not run when disabled by configuration")
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post("/v1/audio/transcriptions", files={"file": AUDIO})
+
+    assert response.status_code == 200
+    assert response.json()["vad"] == {"enabled": False, "applied": False}
+    assert fake_whisper[0]["content"] == AUDIO[1]
+
+
+def test_vad_can_be_enabled_per_request_when_disabled_by_default(
+    client, fake_whisper, monkeypatch
+):
+    monkeypatch.setenv("SPEECHINT_VAD_ENABLED", "0")
+    config.reset_settings()
+
+    async def filter_audio(content, settings):
+        return vad_result()
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": AUDIO},
+        data={"vad": "true"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["vad"]["enabled"] is True
+    assert response.json()["vad"]["applied"] is True
+    assert fake_whisper[0]["content"] == VAD_WAV
+
+
+def test_config_reports_vad_settings_from_environment(client, monkeypatch):
+    monkeypatch.setenv("SPEECHINT_VAD_THRESHOLD", "0.7")
+    monkeypatch.setenv("SPEECHINT_VAD_MIN_SPEECH_MS", "300")
+    monkeypatch.setenv("SPEECHINT_VAD_MIN_SILENCE_MS", "150")
+    monkeypatch.setenv("SPEECHINT_VAD_PAD_MS", "50")
+    config.reset_settings()
+
+    body = client.get("/v1/config").json()["transcription"]["vad"]
+
+    assert body["threshold"] == 0.7
+    assert body["min_speech_duration_ms"] == 300
+    assert body["min_silence_duration_ms"] == 150
+    assert body["speech_pad_ms"] == 50
+    assert body["sample_rate"] == 16000
+    assert body["model"] == "silero-vad"
+
+
 # ── dictation processing ──────────────────────────────────────────────────────
 
 
@@ -716,6 +899,49 @@ def test_dictate_accepts_a_json_command_table(client, fake_whisper, fake_model):
 
     assert response.status_code == 200
     assert '"stern"→"*"' in fake_model["payloads"][0]["messages"][0]["content"]
+
+
+def test_dictate_uses_vad_and_skips_whisper_without_speech(
+    client, fake_whisper, fake_model, monkeypatch
+):
+    async def filter_audio(content, settings):
+        return vad_result(
+            speech_detected=False,
+            audio=None,
+            speech_ms=0,
+            removed_ms=1000,
+            segments=0,
+        )
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post("/v1/dictate", files={"file": AUDIO})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["transcript"] == ""
+    assert body["text"] == ""
+    assert body["transcribe_ms"] == 0
+    assert body["vad"]["speech_detected"] is False
+    assert fake_whisper == []
+    assert fake_model["payloads"] == []
+
+
+def test_dictate_can_disable_vad(client, fake_whisper, fake_model, monkeypatch):
+    async def filter_audio(content, settings):
+        raise AssertionError("VAD must not run when vad=0")
+
+    monkeypatch.setattr(vad, "filter_audio", filter_audio)
+
+    response = client.post(
+        "/v1/dictate",
+        files={"file": AUDIO},
+        data={"vad": "0"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["vad"] == {"enabled": False, "applied": False}
+    assert fake_whisper[0]["content"] == AUDIO[1]
 
 
 def test_root_lists_the_endpoints(client):

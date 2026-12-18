@@ -13,6 +13,7 @@ from typing import Optional
 DEFAULT_WHISPER_URL = "http://whisper:8080"
 DEFAULT_LLM_URL = "http://llm:8080"
 DEFAULT_LLM_MODEL = "Qwen3.5-2B Q4"
+DEFAULT_VAD_MODEL_PATH = "/app/models/silero_vad.onnx"
 LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 
 
@@ -30,6 +31,28 @@ def _number(name: str, default: int, low: int, high: int) -> int:
     except ValueError:
         return default
     return max(low, min(high, value))
+
+
+def _float(name: str, default: float, low: float, high: float) -> float:
+    raw = _text(name)
+    if raw == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
+def _flag(name: str, default: bool) -> bool:
+    raw = _text(name).lower()
+    if raw == "":
+        return default
+    if raw in ("1", "true", "yes", "on", "ja", "an", "enabled"):
+        return True
+    if raw in ("0", "false", "no", "off", "nein", "aus", "disabled"):
+        return False
+    return default
 
 
 @dataclass(frozen=True)
@@ -62,6 +85,25 @@ class LlmSettings:
 
 
 @dataclass(frozen=True)
+class VadSettings:
+    """Silero VAD pre-filter in front of whisper.cpp."""
+
+    enabled: bool = True
+    model_path: str = DEFAULT_VAD_MODEL_PATH
+    ffmpeg: str = "ffmpeg"
+    threshold: float = 0.5
+    min_speech_ms: int = 250
+    min_silence_ms: int = 100
+    speech_pad_ms: int = 30
+    sample_rate: int = 16000
+    window_samples: int = 512
+
+    @property
+    def neg_threshold(self) -> float:
+        return max(self.threshold - 0.15, 0.01)
+
+
+@dataclass(frozen=True)
 class Settings:
     """Complete gateway configuration."""
 
@@ -76,6 +118,7 @@ class Settings:
     starting_grace_seconds: int = 900
     whisper: WhisperSettings = field(default_factory=WhisperSettings)
     llm: LlmSettings = field(default_factory=LlmSettings)
+    vad: VadSettings = field(default_factory=VadSettings)
 
     @property
     def auth_required(self) -> bool:
@@ -116,6 +159,15 @@ def load_settings() -> Settings:
             token=_text("LLM_TOKEN"),
             timeout=_number("LLM_TIMEOUT", 60, 5, 900),
             model=_text("LLM_MODEL", DEFAULT_LLM_MODEL),
+        ),
+        vad=VadSettings(
+            enabled=_flag("SPEECHINT_VAD_ENABLED", True),
+            model_path=_text("SPEECHINT_VAD_MODEL_PATH", DEFAULT_VAD_MODEL_PATH),
+            ffmpeg=_text("SPEECHINT_FFMPEG", "ffmpeg"),
+            threshold=_float("SPEECHINT_VAD_THRESHOLD", 0.5, 0.0, 1.0),
+            min_speech_ms=_number("SPEECHINT_VAD_MIN_SPEECH_MS", 250, 0, 5000),
+            min_silence_ms=_number("SPEECHINT_VAD_MIN_SILENCE_MS", 100, 0, 5000),
+            speech_pad_ms=_number("SPEECHINT_VAD_PAD_MS", 30, 0, 1000),
         ),
     )
 

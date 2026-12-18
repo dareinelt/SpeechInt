@@ -29,7 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from . import __version__, dictation, health, host, whisper
+from . import __version__, dictation, health, host, vad, whisper
 from .commands import DEFAULT_COMMANDS, normalize_commands
 from .config import get_settings
 from .errors import SpeechIntError, bad_request, payload_too_large, unauthorized
@@ -53,6 +53,7 @@ async def lifespan(_app: FastAPI):
     """
 
     host.log_sizing()
+    vad.log_status(get_settings().vad)
     yield
 
 
@@ -158,6 +159,40 @@ def _safe_filename(name: Optional[str]) -> str:
     return cleaned or "segment.wav"
 
 
+async def _prepare_audio(
+    current: Any,
+    content: bytes,
+    filename: str,
+    mime: str,
+    vad_flag: str,
+) -> tuple[bytes, str, str, dict, bool]:
+    """Run the optional Silero VAD pre-filter.
+
+    Returns the audio that goes to whisper (filename and MIME type included),
+    the public VAD summary for the response and whether VAD established that
+    the segment carries no speech at all.
+    """
+
+    enabled = vad.parse_toggle(vad_flag, current.vad.enabled)
+    if not enabled:
+        return content, filename, mime, {"enabled": False, "applied": False}, False
+
+    result = await vad.filter_audio(content, current.vad)
+    info = {"enabled": True, **vad.public_summary(result)}
+
+    if not result.get("applied"):
+        log.warning(
+            "Silero VAD nicht angewendet – Audio geht unverändert an Whisper: %s",
+            result.get("reason") or "unbekannter Grund",
+        )
+        return content, filename, mime, info, False
+
+    if not result.get("speech_detected"):
+        return b"", filename, mime, info, True
+
+    return result["audio"], result["filename"], result["mime"], info, False
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 
@@ -250,12 +285,13 @@ async def config() -> dict:
         "ok": True,
         "service": "speechint",
         "version": __version__,
-        "capabilities": ["transcribe", "process", "dictate", "chat"],
+        "capabilities": ["transcribe", "process", "dictate", "chat", "vad"],
         "transcription": {
             "configured": current.whisper.configured,
             "model": current.whisper.model,
             "language": current.whisper.language,
             "timeout_seconds": current.whisper.timeout,
+            "vad": vad.describe(current.vad),
         },
         "dictation": {
             "configured": current.llm.configured,
@@ -306,10 +342,13 @@ async def transcriptions(
     language: str = Form(""),
     model: str = Form(""),
     response_format: str = Form("json"),
+    vad_flag: str = Form("", alias="vad"),
 ) -> Any:
     """Transcribe one recorded audio segment.
 
-    The recognised text is returned unchanged and is never stored.
+    The recognised text is returned unchanged and is never stored. By default
+    Silero VAD removes silence and noise before whisper.cpp sees the audio;
+    send ``vad=0`` to transcribe the segment as uploaded.
     """
 
     current = get_settings()
@@ -323,23 +362,50 @@ async def transcriptions(
     # failed transcription.
     await health.require_ready(current, "whisper")
 
+    language = (language or current.whisper.language).strip()
     started_at = time.monotonic()
-    result = await whisper.transcribe(
-        current.whisper,
+    audio, filename, mime, vad_info, no_speech = await _prepare_audio(
+        current,
         content,
         _safe_filename(file.filename),
         file.content_type or "",
-        language=(language or current.whisper.language).strip(),
-        model=model.strip(),
+        vad_flag,
     )
 
-    text = result["text"]
-    log.info(
-        "Segment transkribiert (%s, %d Bytes, %d ms).",
-        dictation.log_summary(text),
-        len(content),
-        result["duration_ms"],
-    )
+    if no_speech:
+        log.info(
+            "Silero VAD: keine Sprache erkannt (%d Bytes, %d ms Stille).",
+            len(content),
+            int(vad_info.get("removed_ms") or 0),
+        )
+        text = ""
+        duration_ms = 0
+        model_name = current.whisper.model
+    else:
+        if vad_info.get("enabled") and vad_info.get("applied"):
+            log.info(
+                "Silero VAD: %d ms Sprache von %d ms behalten (%d Segmente).",
+                int(vad_info.get("speech_ms") or 0),
+                int(vad_info.get("original_ms") or 0),
+                int(vad_info.get("segments") or 0),
+            )
+        result = await whisper.transcribe(
+            current.whisper,
+            audio,
+            filename,
+            mime,
+            language=language,
+            model=model.strip(),
+        )
+        text = result["text"]
+        duration_ms = result["duration_ms"]
+        model_name = result["model"]
+        log.info(
+            "Segment transkribiert (%s, %d Bytes, %d ms).",
+            dictation.log_summary(text),
+            len(content),
+            duration_ms,
+        )
 
     if response_format == "text":
         return PlainTextResponse(content=text)
@@ -348,11 +414,12 @@ async def transcriptions(
         "ok": True,
         "text": text,
         "empty": text == "",
-        "model": result["model"],
-        "language": (language or current.whisper.language).strip(),
-        "duration_ms": result["duration_ms"],
+        "model": model_name,
+        "language": language,
+        "duration_ms": duration_ms,
         "bytes": len(content),
         "total_ms": int(round((time.monotonic() - started_at) * 1000)),
+        "vad": vad_info,
     }
 
 
@@ -425,6 +492,7 @@ async def dictate(
     prompt: str = Form(""),
     commands: str = Form(""),
     model: str = Form(""),
+    vad_flag: str = Form("", alias="vad"),
 ) -> dict:
     """Transcribe an audio segment and process it in one call.
 
@@ -440,20 +508,40 @@ async def dictate(
     await health.require_ready(current, "whisper", "llm")
 
     started_at = time.monotonic()
+    vad_info: dict[str, Any] = {
+        "enabled": vad.parse_toggle(vad_flag, current.vad.enabled),
+        "applied": False,
+    }
     if not content:
         transcript = ""
         transcribe_ms = 0
     else:
-        transcription = await whisper.transcribe(
-            current.whisper,
+        audio, filename, mime, vad_info, no_speech = await _prepare_audio(
+            current,
             content,
             _safe_filename(file.filename),
             file.content_type or "",
-            language=(language or current.whisper.language).strip(),
-            model="",
+            vad_flag,
         )
-        transcript = transcription["text"]
-        transcribe_ms = transcription["duration_ms"]
+        if no_speech:
+            transcript = ""
+            transcribe_ms = 0
+            log.info(
+                "Silero VAD: keine Sprache erkannt (%d Bytes, %d ms Stille) – Diktat übersprungen.",
+                len(content),
+                int(vad_info.get("removed_ms") or 0),
+            )
+        else:
+            transcription = await whisper.transcribe(
+                current.whisper,
+                audio,
+                filename,
+                mime,
+                language=(language or current.whisper.language).strip(),
+                model="",
+            )
+            transcript = transcription["text"]
+            transcribe_ms = transcription["duration_ms"]
 
     result = await process_fragment(
         transcript,
@@ -475,4 +563,5 @@ async def dictate(
         "transcribe_ms": transcribe_ms,
         "process_ms": result["duration_ms"],
         "total_ms": int(round((time.monotonic() - started_at) * 1000)),
+        "vad": vad_info,
     }
