@@ -123,6 +123,7 @@ zwischengespeichert – häufiges Pollen ist billig.
 | `language` | Text | nein | ISO-Sprache, Standard aus der Konfiguration (`de`) |
 | `model` | Text | nein | Modell überschreiben; leer = konfiguriertes Modell (`small`) |
 | `response_format` | Text | nein | `json` (Standard) oder `text` |
+| `vad` | Text | nein | Silero VAD an/aus (`1`/`true` bzw. `0`/`false`); leer = Serverstandard `SPEECHINT_VAD_ENABLED` |
 
 Antwort 200 (`json`):
 
@@ -135,12 +136,48 @@ Antwort 200 (`json`):
   "language": "de",
   "duration_ms": 412,
   "bytes": 33152,
-  "total_ms": 430
+  "total_ms": 430,
+  "vad": {
+    "enabled": true,
+    "applied": true,
+    "speech_detected": true,
+    "original_ms": 12000,
+    "speech_ms": 8400,
+    "removed_ms": 3600,
+    "segments": 3
+  }
 }
 ```
 
 Ein leeres Segment ist kein Fehler: die Antwort enthält `"text": ""`,
 `"empty": true`, ohne den Whisper-Server zu belasten.
+
+### Silero VAD
+
+Mit `vad=1` (oder per `SPEECHINT_VAD_ENABLED=true`, Standard) entfernt das
+Gateway vor whisper.cpp Stille und Geräusche: ffmpeg dekodiert das Upload nach
+16 kHz Mono-PCM, das Silero-ONNX-Modell liefert für 512-Sample-Fenster
+Sprachwahrscheinlichkeiten und nur die Sprachabschnitte werden als WAV an
+whisper.cpp geschickt. Silero läuft **immer auf der CPU** des
+Gateway-Containers (ONNX Runtime `CPUExecutionProvider`), auch wenn whisper per
+`WHISPER_IMAGE_TAG` auf einer GPU läuft.
+
+Feld `vad` der Antwort:
+
+| Feld | Bedeutung |
+|---|---|
+| `enabled` | VAD war für diese Anfrage eingeschaltet |
+| `applied` | VAD wurde tatsächlich ausgeführt |
+| `speech_detected` | mindestens ein Sprachabschnitt gefunden |
+| `original_ms` / `speech_ms` / `removed_ms` | Dauer vorher, behalten, entfernt |
+| `segments` | Anzahl der Sprachabschnitte |
+| `reason` | Grund, falls `applied: false` (Fail-open: Original wird an whisper geschickt) |
+
+Erkennt VAD keine Sprache (`speech_detected: false`), wird whisper.cpp nicht
+aufgerufen und die Antwort ist wie bei einem leeren Segment (`text: ""`,
+`empty: true`, `duration_ms: 0`). Bei `vad=0` enthält die Antwort
+`"vad": {"enabled": false, "applied": false}`; das Audio wird unverändert an
+whisper.cpp geschickt.
 
 ## POST /v1/dictate/process
 
@@ -192,6 +229,7 @@ ist zustandslos und speichert weder Text noch Audio.
 | `prompt` | Text | nein | wie oben |
 | `commands` | Text | nein | Befehlstabelle als **JSON-String** (Multipart) |
 | `model` | Text | nein | Modell überschreiben |
+| `vad` | Text | nein | Silero VAD an/aus (`1`/`0`); leer = Serverstandard |
 
 Antwort 200:
 
@@ -206,9 +244,22 @@ Antwort 200:
   "whisper_model": "small",
   "transcribe_ms": 412,
   "process_ms": 268,
-  "total_ms": 690
+  "total_ms": 690,
+  "vad": {
+    "enabled": true,
+    "applied": true,
+    "speech_detected": true,
+    "original_ms": 12000,
+    "speech_ms": 8400,
+    "removed_ms": 3600,
+    "segments": 3
+  }
 }
 ```
+
+`vad` verhält sich wie bei `/v1/audio/transcriptions`. Erkennt Silero VAD keine
+Sprache, wird weder whisper.cpp noch das Diktat-Modell aufgerufen; `transcript`
+und `text` sind leer und `transcribe_ms` ist `0`.
 
 Beide Komponenten werden vorab geprüft: ist eine noch im Ladezustand, kommt 503
 `service_loading`, ohne dass transkribiert wird.
@@ -228,8 +279,23 @@ llama.cpp.
   "ok": true,
   "service": "speechint",
   "version": "1.0.0",
-  "capabilities": ["transcribe", "process", "dictate", "chat"],
-  "transcription": { "configured": true, "model": "small", "language": "de", "timeout_seconds": 120.0 },
+  "capabilities": ["transcribe", "process", "dictate", "chat", "vad"],
+  "transcription": {
+    "configured": true,
+    "model": "small",
+    "language": "de",
+    "timeout_seconds": 120.0,
+    "vad": {
+      "enabled": true,
+      "available": true,
+      "model": "silero-vad",
+      "threshold": 0.5,
+      "min_speech_duration_ms": 250,
+      "min_silence_duration_ms": 100,
+      "speech_pad_ms": 30,
+      "sample_rate": 16000
+    }
+  },
   "dictation": {
     "configured": true,
     "model": "Qwen3.5-2B Q4",
@@ -247,7 +313,7 @@ llama.cpp.
     "avx2": true,
     "architecture": "x86_64",
     "minimum": { "cores": 6, "memory_gb": 16.0, "avx2": true },
-    "budget_gb": { "gateway": 0.3, "whisper": 1.2, "llm": 3.0 },
+    "budget_gb": { "gateway": 0.4, "whisper": 1.2, "llm": 3.0 },
     "meets_minimum": true,
     "warnings": []
   }

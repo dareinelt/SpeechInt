@@ -64,6 +64,15 @@ services:
       WHISPER_TIMEOUT: ${WHISPER_TIMEOUT:-120}
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
       WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-de}
+      # Silero VAD in front of whisper: strips silence/noise before recognition.
+      # Per request it can be switched with the `vad` form field (1/0).
+      # It always runs on the CPU in this container, even when whisper is
+      # offloaded to a GPU via WHISPER_IMAGE_TAG.
+      SPEECHINT_VAD_ENABLED: ${SPEECHINT_VAD_ENABLED:-true}
+      SPEECHINT_VAD_THRESHOLD: ${SPEECHINT_VAD_THRESHOLD:-0.5}
+      SPEECHINT_VAD_MIN_SPEECH_MS: ${SPEECHINT_VAD_MIN_SPEECH_MS:-250}
+      SPEECHINT_VAD_MIN_SILENCE_MS: ${SPEECHINT_VAD_MIN_SILENCE_MS:-100}
+      SPEECHINT_VAD_PAD_MS: ${SPEECHINT_VAD_PAD_MS:-30}
       LLM_URL: http://llm:8080
       LLM_TOKEN: ${LLM_TOKEN:-}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}

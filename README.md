@@ -3,6 +3,7 @@
 Spracherkennung und Diktat-Nachbearbeitung als eigener Dienst.
 
 SpeechInt kapselt die rechenintensiven Teile der Diktatfunktion von LLMInt –
+**Silero VAD** (Sprachaktivierungserkennung vor der Transkription),
 **whisper.cpp** (Spracherkennung, Modell `small`) und **llama.cpp** mit
 **Qwen3.5-2B Q4** (Nachbearbeitung des Transkripts) – hinter einer kleinen
 HTTP-API. Damit lassen sich diese Komponenten auf einen separaten Docker-Host
@@ -12,8 +13,11 @@ auslagern, während LLMInt selbst schlank bleibt und nur noch HTTP-Aufrufe macht
 ┌────────────┐   HTTP    ┌──────────────────────────────────────────┐
 │  LLMInt    │ ────────► │  SpeechInt (eigener Docker-Host)         │
 │  Diktat-UI │  /v1/*    │                                          │
-└────────────┘           │  gateway ──► whisper.cpp   (small)       │
-                         │     │        llama.cpp     (Qwen3.5-2B Q4)│
+└────────────┘           │  gateway ──► Silero VAD (CPU)            │
+                         │     │            │                      │
+                         │     │            ▼                      │
+                         │     ├──► whisper.cpp   (small)           │
+                         │     │    llama.cpp     (Qwen3.5-2B Q4)   │
                          │     └── /v1/ready: sind die Modelle da?  │
                          └──────────────────────────────────────────┘
 ```
@@ -45,7 +49,7 @@ bricht nichts ab, sondern protokolliert die Abweichung beim Start und meldet sie
   "avx2": true,
   "architecture": "x86_64",
   "minimum": { "cores": 6, "memory_gb": 16.0, "avx2": true },
-  "budget_gb": { "gateway": 0.3, "whisper": 1.2, "llm": 3.0 },
+  "budget_gb": { "gateway": 0.4, "whisper": 1.2, "llm": 3.0 },
   "meets_minimum": true,
   "warnings": []
 }
@@ -63,10 +67,10 @@ Auf der Referenzmaschine bleibt der gesamte Stack deutlich unter 16 GB:
 
 | Container | Bedarf | Grenze (`mem_limit`) | Zweck |
 |---|---:|---:|---|
-| `gateway` | ~0,3 GB | 512 MB | FastAPI, hält keine Modelle |
+| `gateway` | ~0,4 GB | 512 MB | FastAPI + Silero VAD (ONNX, CPU) |
 | `whisper` | ~1,2 GB | 2 GB | `ggml-small.bin` + Inferenzpuffer |
 | `llm` | ~3,0 GB | 5 GB | Q4_K_M-Gewichte + KV-Cache |
-| **Summe** | **~4,5 GB** | 7,5 GB | Rest bleibt für OS, Page-Cache, Downloads |
+| **Summe** | **~4,6 GB** | 7,5 GB | Rest bleibt für OS, Page-Cache, Downloads |
 
 Die Grenzen sind über `.env` anpassbar (`WHISPER_MEM_LIMIT`, `LLM_MEM_LIMIT`,
 `SPEECHINT_MEM_LIMIT`). Wer ein größeres Modell einsetzt, muss sie mit anheben.
@@ -124,7 +128,7 @@ internen Netz. Alle `/v1/*`-Routen außer `/v1/ready` verlangen den Token als
 
 Die interaktive Beschreibung liegt unter `http://<host>:<port>/docs`:
 
-![Swagger UI des Gateways](docs/screenshots/api-docs.png)
+![Swagger UI des Gateways mit dem Parameter vad](docs/screenshots/api-docs.png)
 
 Beispiele:
 
@@ -143,6 +147,64 @@ curl -sS -X POST http://speech:8080/v1/dictate \
   -F file=@segment.wav \
   -F 'commands=[{"phrase":"punkt","type":"insert","value":"."}]'
 ```
+
+## Silero VAD
+
+Vor der eigentlichen Erkennung mit whisper.cpp läuft **Silero VAD**
+(`snakers4/silero-vad`, ONNX-Modell) im Gateway. Sie entfernt Stille, Pausen und
+Hintergrundgeräusche aus dem Audiosegment, sodass whisper.cpp nur die
+tatsächlichen Sprachabschnitte transkribiert. Das macht kurze Diktatsegmente
+schneller und verhindert erfundenen Text auf reiner Stille.
+
+Ablauf je Anfrage an `/v1/audio/transcriptions` oder `/v1/dictate`:
+
+1. Das Upload wird mit **ffmpeg** (im Gateway-Image enthalten) nach 16 kHz
+   Mono-PCM dekodiert.
+2. Das Silero-ONNX-Modell bewertet 512-Sample-Fenster (32 ms) und liefert je
+   Fenster eine Sprachwahrscheinlichkeit.
+3. Erkannte Sprachabschnitte werden mit `speech_pad_ms` gepolstert, kurze
+   Aussetzer unter `min_silence_ms` überbrückt und kurze Blips unter
+   `min_speech_ms` verworfen.
+4. Die verbleibenden Abschnitte werden als ein 16-kHz-WAV an whisper.cpp
+   geschickt.
+
+**Immer CPU:** Silero VAD läuft ausschließlich über `CPUExecutionProvider` im
+Gateway-Container – auch wenn whisper.cpp per `WHISPER_IMAGE_TAG` (z. B.
+`main-cuda`, `server-vulkan`) auf eine GPU ausgelagert ist. Das Gateway benötigt
+dafür weder eine GPU noch CUDA-Bibliotheken.
+
+**Abschalten:** Standardmäßig ist VAD an (`SPEECHINT_VAD_ENABLED=true`). Der
+Client kann es pro Anfrage über das Formularfeld `vad` steuern (`vad=0`/`false`
+zum Abschalten, `vad=1`/`true` zum Einschalten). In LLMInt gibt es dafür einen
+Schalter in der Verwaltung (Standard für alle Diktate) sowie einen Schalter im
+Diktat-Bedienfeld, um VAD bei Bedarf mitten im Diktat auszuschalten. Fehlt das
+Feld, gilt der Serverstandard.
+
+**Ausfallsicherheit:** Ist das Modell, ffmpeg oder onnxruntime nicht verfügbar
+oder kann das Audio nicht dekodiert werden, gibt das Gateway das Original an
+whisper.cpp weiter (Fail-open) und meldet den Grund im Antwortfeld `vad.reason`.
+Erkennt VAD garantiert keine Sprache, wird whisper.cpp nicht aufgerufen und die
+Antwort ist wie bei einem leeren Segment `text: ""`, `empty: true`.
+
+Die Antwort von `/v1/audio/transcriptions` und `/v1/dictate` enthält dafür ein
+`vad`-Objekt:
+
+```json
+"vad": {
+  "enabled": true,
+  "applied": true,
+  "speech_detected": true,
+  "original_ms": 12000,
+  "speech_ms": 8400,
+  "removed_ms": 3600,
+  "segments": 3
+}
+```
+
+Das ONNX-Modell (`silero_vad.onnx`, Version v6.3, ~2,2 MB) wird beim Bau des
+Gateway-Images heruntergeladen und per SHA-256 geprüft; es liegt dort unter
+`/app/models/silero_vad.onnx` und muss zur Laufzeit nicht mehr heruntergeladen
+werden.
 
 ## Ladefortschritt
 
@@ -224,6 +286,11 @@ Alle Werte stehen in `.env` (siehe `.env.example`). Die wichtigsten:
 | `SPEECHINT_MAX_AUDIO_MB` | `25` | Obergrenze eines Audiosegments |
 | `WHISPER_MODEL` | `small` | GGML-Modell (`tiny`…`large-v3`) |
 | `WHISPER_THREADS` | `6` | Threads der Spracherkennung |
+| `SPEECHINT_VAD_ENABLED` | `true` | Silero VAD standardmäßig vorschalten |
+| `SPEECHINT_VAD_THRESHOLD` | `0.5` | Sprachwahrscheinlichkeit (0–1), höher = strenger |
+| `SPEECHINT_VAD_MIN_SPEECH_MS` | `250` | kürzeste Spracheinheit, die bleibt |
+| `SPEECHINT_VAD_MIN_SILENCE_MS` | `100` | Stille, die eine Spracheinheit beendet |
+| `SPEECHINT_VAD_PAD_MS` | `30` | Polsterung links/rechts jeder Spracheinheit |
 | `LLM_GGUF_FILE` | `Qwen3.5-2B-Q4_K_M.gguf` | Modell des Diktats |
 | `LLM_THREADS` | `6` | Threads der Nachbearbeitung |
 | `LLM_CTX_SIZE` | `4096` | Kontextfenster, von allen Slots gemeinsam genutzt |
@@ -243,6 +310,7 @@ gateway/                    FastAPI-Anwendung (die einzige veröffentlichte API)
   app/main.py               Routen und Fehlerbehandlung
   app/health.py             Bereitschafts- und Ladezustände
   app/host.py               Dimensionierung und Mindestanforderungen
+  app/vad.py                Silero VAD (ONNX, CPU) inkl. ffmpeg-Dekodierung
   app/whisper.py            Client für whisper.cpp
   app/llm.py                Client für llama.cpp
   app/pipeline.py           Diktat-Pipeline inkl. Fallback

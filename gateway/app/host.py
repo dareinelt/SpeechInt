@@ -36,7 +36,7 @@ REQUIRES_AVX2 = True
 #: Steady-state footprint of each container on the reference machine, in GB.
 #: Summed up in the README; kept here so the API can report the same numbers.
 BUDGET_GB = {
-    "gateway": 0.3,
+    "gateway": 0.4,
     "whisper": 1.2,
     "llm": 3.0,
 }
